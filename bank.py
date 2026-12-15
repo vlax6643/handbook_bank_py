@@ -46,6 +46,11 @@ DEPOSIT_DESCRIPTION = "{amount:.2f}₽ → карта #{card_id}"
 TRANSFER_DESCRIPTION = "{amount:.2f}₽: карта #{from_card} → карта #{to_card}"
 PAY_DESCRIPTION = "{amount:.2f}₽ (MCC: {mcc}) с карты #{card_id}"
 BALANCE_DESCRIPTION = "Баланс: {balance:.2f}₽"
+CB_DEBIT_PAY_DESCRIPTION = "{amount:.2f}₽ (MCC: {mcc}) с карты #{card_id} (кешбэк {cashback_amount:.2f}₽)"
+SAVING_INTEREST_DESCRIPTION = "Начислены проценты {interest:.2f}₽ по накопительной карте #{card_id}"
+
+DEBIT_DEFAULT_CASHBACK_RATE = 0.03  # кешбэк для дебитовой карты с кешбэком
+SAVING_CARD_DEFAULT_INTEREST = 0.015  # процентная ставка для накопительной карты
 
 # =============================== ГЕНЕРАТОРЫ ДАННЫХ ===============================
 ISSUE_DATE_START = _dt.date(2022, 1, 1)
@@ -128,6 +133,7 @@ class Transaction:
     mcc: str | None  # код покупки транзакции, например 5812 - места общественного питания
     description: str  # краткое пояснение к транзнакции
     timestamp: _dt.datetime  # дата, время осуществления транзакции
+    cashback: float = DEFAULT_CASHBACK_TRANSACTION
 
     def to_csv(self, sign=""):
         fields = [
@@ -137,7 +143,7 @@ class Transaction:
             "" if self.to_card is None else str(self.to_card),
             f"{sign}{self.amount:.2f}₽",
             "" if self.mcc is None else self.mcc,
-            f"{DEFAULT_CASHBACK_TRANSACTION:.2f}₽",
+            f"{self.cashback:.2f}₽",
             self.description,
         ]
         return ",".join(fields)
@@ -268,6 +274,55 @@ class Card:
         return history
 
 
+class SimpleDebitCard(Card):
+    pass
+
+
+class CashbackDebitCard(Card):
+    def __init__(self, *args, cashback_rate=DEBIT_DEFAULT_CASHBACK_RATE, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cashback_rate = cashback_rate
+
+    def pay(self, amount, mcc):
+        self.account.balance -= amount
+        cashback_amount = round((amount * self.cashback_rate), 2)
+        self.account.cashback_balance += cashback_amount
+        pay_transaction = Transaction(
+            self.card_id,
+            None,
+            amount,
+            TransactionType.PAY.value,
+            mcc,
+            CB_DEBIT_PAY_DESCRIPTION.format(amount=amount, mcc=mcc, card_id=self.card_id,
+                                            cashback_amount=cashback_amount),
+            next_timestamp_after(self.issue_date),
+            cashback_amount
+        )
+        self.bank.transaction_log.append(pay_transaction)
+
+
+class SavingCard(Card):
+    def __init__(self, *args, interest_rate=SAVING_CARD_DEFAULT_INTEREST, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.interest_rate = interest_rate
+
+    def accrue_interest(self):
+        account = self.account
+        interest = round((account.balance * self.interest_rate), 2)
+        self.account.balance += interest
+        transaction = Transaction(
+            from_card=None,
+            to_card=self.card_id,
+            amount=interest,
+            type=TransactionType.INTEREST.value,
+            mcc=None,
+            description=SAVING_INTEREST_DESCRIPTION.format(interest=interest, card_id=self.card_id),
+            timestamp=next_timestamp_after(self.issue_date),
+            cashback=0
+        )
+        self.bank.transaction_log.append(transaction)
+
+
 @dataclass
 class Bank:
     name: str
@@ -352,3 +407,42 @@ class Bank:
         for t in sorted(self.transaction_log, key=lambda t: t.timestamp):
             history.append(t.to_csv())
         return history
+
+    def issue_simple_debit_card(
+            self, last_name, first_name, pin, phone, payment_system, **kwargs
+    ):
+        return self.apply_for_card(
+            last_name,
+            first_name,
+            pin,
+            phone,
+            payment_system,
+            card_class=SimpleDebitCard,
+            **kwargs,
+        )
+
+    def issue_cashback_debit_card(
+            self, last_name, first_name, pin, phone, payment_system, **kwargs
+    ):
+        return self.apply_for_card(
+            last_name,
+            first_name,
+            pin,
+            phone,
+            payment_system,
+            card_class=CashbackDebitCard,
+            **kwargs,
+        )
+
+    def issue_saving_card(
+            self, last_name, first_name, pin, phone, payment_system, **kwargs
+    ):
+        return self.apply_for_card(
+            last_name,
+            first_name,
+            pin,
+            phone,
+            payment_system,
+            card_class=SavingCard,
+            **kwargs,
+        )
