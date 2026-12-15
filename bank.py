@@ -1,7 +1,9 @@
 import datetime as _dt
+import functools
 import itertools as _it
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 
 # =============================== КОНСТАНТЫ ===============================
 DEFAULT_CARD_INFO_FIELDS = [
@@ -52,6 +54,17 @@ SAVING_INTEREST_DESCRIPTION = "Начислены проценты {interest:.2f
 DEBIT_DEFAULT_CASHBACK_RATE = 0.03  # кешбэк для дебитовой карты с кешбэком
 SAVING_CARD_DEFAULT_INTEREST = 0.015  # процентная ставка для накопительной карты
 
+DEPOSIT_LIMIT = 1_000_000.00
+TRANSFER_LIMIT = 500_000.00
+PAY_LIMIT = 500_000.00
+MAX_CASHBACK_RATE = 0.10  # 10%
+MAX_SAVING_INTEREST_RATE = 0.3
+
+FORBIDDEN_MCC = {"7995", "4829", "6051"}  # Пример: азартные игры, переводы, квази-кеш.
+
+MAX_ACTIVE_DEBIT_CARDS = 5
+NAME_PATTERN = re.compile(r"[А-Яа-яЁё]+(-[А-Яа-яЁё]+)*")
+
 # =============================== ГЕНЕРАТОРЫ ДАННЫХ ===============================
 ISSUE_DATE_START = _dt.date(2022, 1, 1)
 ISSUE_DATE_GENERATOR = (ISSUE_DATE_START + _dt.timedelta(days=i) for i in _it.count())
@@ -99,6 +112,83 @@ class TransactionType(Enum):
     INTEREST = "interest"
 
 
+# ======================= КАТАЛОГ СООБЩЕНИЙ ОБ ОШИБКАХ =======================
+class BankError(Exception):
+    """Базовый класс для всех ошибок банковского приложения."""
+
+
+class ValidationError(BankError):
+    """Ошибка валидации пользовательских данных (форматы, обязательные поля, допустимые значения)."""
+
+    PIN_MISMATCH = "Введенный ПИН-код не соответствует текущему"
+    PIN_INVALID = "ПИН-код должен быть строкой из 4 символов"
+    PIN_FORMAT_INVALID = "ПИН-код должен состоять только из цифр"
+    NAME_INVALID = "Имя и фамилия должны быть на русском, без использования специальных символов"
+    AMOUNT_NEGATIVE = "Сумма должна быть положительной"
+    DEPOSIT_AMOUNT_NEGATIVE = "Сумма пополнений должна быть положительной"
+    CASHBACK_NEGATIVE = "Процент кешбэка на покупки должен быть положительным"
+    INTEREST_NEGATIVE = "Ставка по счету должна быть положительной"
+    PAY_AMOUNT_NEGATIVE = "Сумма покупки должна быть положительной"
+    INVALID_MCC = "Неверный код категории продавца (MCC)"
+    PAYMENT_SYSTEM_NOT_SUPPORTED = "Платежная система {payment_system} не поддерживается банком"
+
+
+class NotFoundError(BankError):
+    """Ошибка отсутствия объекта: карта, счёт, пользователь не найдены."""
+
+    RECIPIENT_NOT_FOUND = "Ошибка номером карты. Такой карты не существует."
+
+
+class AccessError(BankError):
+    """Ошибка доступа к объекту или операции: карта/счёт не активны, недоступны или не привязаны."""
+
+    CARD_CLOSED = "Карта закрыта или заблокирована. Невозможно провести операцию."
+    ACCOUNT_NOT_LINKED = "Карта не привязана к счёту"
+    BANK_NOT_LINKED = "Карта не привязана к банку"
+    RECIPIENT_ACCOUNT_NOT_LINKED = "Карта получателя не привязана к счёту"
+    RECIPIENT_CARD_CLOSED = "Карта получателя закрыта или заблокирована. Невозможно провести операцию."
+
+
+class BusinessRuleError(BankError):
+    """Ошибка бизнес-логики: нарушено ограничение по правилам банка
+    (лимиты, количество, уникальность, запрещённые операции)."""
+
+    DEPOSIT_LIMIT_EXCEEDED = "Превышен лимит депозита. Карта заблокирована до выяснения причин."
+    TRANSFER_LIMIT_EXCEEDED = "Подозрение на мошенническую операцию. Карта заблокирована до выяснения причин."
+    CASHBACK_LIMIT = "Процент кешбэка завышен, возможна техническая ошибка. Карта заблокирована до выяснения причин."
+    TRANSFER_TO_SELF = "Нельзя пересылать деньги самому себе"
+    USER_CONFLICT = "Пользователь с таким телефоном уже зарегистрирован"
+    TOO_MANY_DEBIT_CARDS = "У пользователя уже есть пять дебетовых карт"
+    MCC_FORBIDDEN = "Оплата отклонена. Покупки по {mcc} запрещены банком"
+    PURCHASE_LIMIT_EXCEEDED = "Сумма оплаты превышает лимит. Операция заблокирована до выяснения причин."
+    PAYMENT_NOT_ALLOWED_FOR_SAVING = "С накопительного счёта нельзя списывать покупки"
+    SAVING_RATE_TOO_HIGH = (
+        "Ставка накопления завышена, возможна техническая ошибка. "
+        "Карта заблокирована до выяснения причины."
+    )
+
+
+class InsufficientFundsError(BankError):
+    """Ошибка недостатка денег."""
+
+    INSUFFICIENT_FUNDS_FOR_PAYMENT = "Недостаточно денег для оплаты."
+    INSUFFICIENT_FUNDS_FOR_TRANSFER = "Недостаточно денег для осуществления перевода."
+
+
+# =============================== ДЕКОРАТОРЫ ===============================
+def handle_bank_errors(func):
+    """Перехватывает ошибки банка и выводит их текст, не прерывая программу."""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except BankError as e:
+            print(e)
+
+    return wrapper
+
+
 # ============================== ОСНОВНЫЕ КЛАССЫ ===============================
 @dataclass
 class User:
@@ -111,9 +201,15 @@ class User:
     accounts: list = field(default_factory=list)
     cards: list = field(default_factory=list)
 
+    @handle_bank_errors
     def change_pin(self, old_pin, new_pin):
-        if self.pin == old_pin:
-            self.pin = new_pin
+        if not all(isinstance(p, str) and len(p) == 4 for p in (old_pin, new_pin)):
+            raise ValidationError(ValidationError.PIN_INVALID)
+        if not all(p.isdigit() for p in (old_pin, new_pin)):
+            raise ValidationError(ValidationError.PIN_FORMAT_INVALID)
+        if self.pin != old_pin:
+            raise ValidationError(ValidationError.PIN_MISMATCH)
+        self.pin = new_pin
 
 
 @dataclass
@@ -182,7 +278,53 @@ class Card:
                 self.issue_date.day,
             )
 
+    def _check_linked(self):
+        if self.account is None:
+            raise AccessError(AccessError.ACCOUNT_NOT_LINKED)
+
+    def _check_status(self):
+        if self.status in [CardStatus.CLOSED, CardStatus.BLOCKED]:
+            raise AccessError(AccessError.CARD_CLOSED)
+
+    def _check_active(self):
+        self._check_linked()
+        self._check_status()
+
+    def _raise_limit_error_and_block(self, error):
+        self.status = CardStatus.BLOCKED
+        raise error
+
+    @staticmethod
+    def _check_mcc_format(mcc):
+        if not (isinstance(mcc, str) and len(mcc) == 4 and mcc.isdigit()):
+            raise ValidationError(ValidationError.INVALID_MCC)
+
+    def _check_payment_rules(self, amount, mcc):
+        """Общие проверки оплаты: запрещённый MCC, лимит, баланс."""
+        if mcc in FORBIDDEN_MCC:
+            raise BusinessRuleError(BusinessRuleError.MCC_FORBIDDEN.format(mcc=mcc))
+        if amount > PAY_LIMIT:
+            self._raise_limit_error_and_block(BusinessRuleError(BusinessRuleError.PURCHASE_LIMIT_EXCEEDED))
+        if self.account.balance < amount:
+            raise InsufficientFundsError(InsufficientFundsError.INSUFFICIENT_FUNDS_FOR_PAYMENT)
+
+    def _record_payment(self, amount, mcc, description, cashback=DEFAULT_CASHBACK_TRANSACTION):
+        self.account.balance -= amount
+        pay_transaction = Transaction(
+            from_card=self.card_id,
+            to_card=None,
+            amount=amount,
+            type=TransactionType.PAY.value,
+            mcc=mcc,
+            description=description,
+            timestamp=next_timestamp_after(self.issue_date),
+            cashback=cashback,
+        )
+        self.bank.transaction_log.append(pay_transaction)
+
+    @handle_bank_errors
     def get_card_info(self, fields: list = None):
+        self._check_active()
         user = self.account.owner
 
         data = {
@@ -216,13 +358,23 @@ class Card:
             f"status={self.status}, issue_date={self.issue_date}, expiry_date={self.expiry_date})"
         )
 
+    @handle_bank_errors
     def close(self):
         self.status = CardStatus.CLOSED
 
+    @handle_bank_errors
     def get_balance(self):
+        self._check_active()
         return BALANCE_DESCRIPTION.format(balance=self.account.balance)
 
+    @handle_bank_errors
     def deposit(self, value):
+        if value <= 0:
+            raise ValidationError(ValidationError.DEPOSIT_AMOUNT_NEGATIVE)
+        self._check_active()
+        if value > DEPOSIT_LIMIT:
+            self._raise_limit_error_and_block(BusinessRuleError(BusinessRuleError.DEPOSIT_LIMIT_EXCEEDED))
+
         self.account.balance += value
         new_transaction = Transaction(
             None,
@@ -235,20 +387,44 @@ class Card:
         )
         self.bank.transaction_log.append(new_transaction)
 
+    @handle_bank_errors
     def pay(self, amount, mcc):
-        self.account.balance -= amount
-        pay_transaction = Transaction(
-            self.card_id,
-            None,
-            amount,
-            TransactionType.PAY.value,
-            mcc,
-            PAY_DESCRIPTION.format(amount=amount, mcc=mcc, card_id=self.card_id),
-            next_timestamp_after(self.issue_date)
-        )
-        self.bank.transaction_log.append(pay_transaction)
+        if amount <= 0:
+            raise ValidationError(ValidationError.PAY_AMOUNT_NEGATIVE)
+        self._check_mcc_format(mcc)
+        self._check_active()
+        self._check_payment_rules(amount, mcc)
 
+        description = PAY_DESCRIPTION.format(amount=amount, mcc=mcc, card_id=self.card_id)
+        self._record_payment(amount, mcc, description)
+
+    @handle_bank_errors
     def transfer(self, target_card, amount):
+        if amount <= 0:
+            raise ValidationError(ValidationError.AMOUNT_NEGATIVE)
+
+        if target_card is None:
+            raise NotFoundError(NotFoundError.RECIPIENT_NOT_FOUND)
+
+        self._check_linked()
+
+        if target_card.account is None:
+            raise AccessError(AccessError.RECIPIENT_ACCOUNT_NOT_LINKED)
+
+        self._check_status()
+
+        if target_card.status in [CardStatus.CLOSED, CardStatus.BLOCKED]:
+            raise AccessError(AccessError.RECIPIENT_CARD_CLOSED)
+
+        if self.card_id == target_card.card_id:
+            raise BusinessRuleError(BusinessRuleError.TRANSFER_TO_SELF)
+
+        if amount > TRANSFER_LIMIT:
+            self._raise_limit_error_and_block(BusinessRuleError(BusinessRuleError.TRANSFER_LIMIT_EXCEEDED))
+
+        if self.account.balance < amount:
+            raise InsufficientFundsError(InsufficientFundsError.INSUFFICIENT_FUNDS_FOR_TRANSFER)
+
         self.account.balance -= amount
         target_card.account.balance += amount
         latest_issue = max(self.issue_date, target_card.issue_date)
@@ -264,7 +440,13 @@ class Card:
         )
         self.bank.transaction_log.append(transfer_transaction)
 
+    @handle_bank_errors
     def get_transaction_history(self):
+        self._check_linked()
+        if self.bank is None:
+            raise AccessError(AccessError.BANK_NOT_LINKED)
+        self._check_status()
+
         history = list(TRANSACTION_HISTORY_HEADER)
         for t in sorted(self.bank.transaction_log, key=lambda t: t.timestamp):
             if t.to_card == self.card_id:
@@ -283,22 +465,24 @@ class CashbackDebitCard(Card):
         super().__init__(*args, **kwargs)
         self.cashback_rate = cashback_rate
 
+    @handle_bank_errors
     def pay(self, amount, mcc):
-        self.account.balance -= amount
-        cashback_amount = round((amount * self.cashback_rate), 2)
-        self.account.cashback_balance += cashback_amount
-        pay_transaction = Transaction(
-            self.card_id,
-            None,
-            amount,
-            TransactionType.PAY.value,
-            mcc,
-            CB_DEBIT_PAY_DESCRIPTION.format(amount=amount, mcc=mcc, card_id=self.card_id,
-                                            cashback_amount=cashback_amount),
-            next_timestamp_after(self.issue_date),
-            cashback_amount
+        if amount <= 0:
+            raise ValidationError(ValidationError.PAY_AMOUNT_NEGATIVE)
+        self._check_mcc_format(mcc)
+        if self.cashback_rate < 0:
+            raise ValidationError(ValidationError.CASHBACK_NEGATIVE)
+        self._check_active()
+        if self.cashback_rate >= MAX_CASHBACK_RATE:
+            self._raise_limit_error_and_block(BusinessRuleError(BusinessRuleError.CASHBACK_LIMIT))
+        self._check_payment_rules(amount, mcc)
+
+        cashback_amount = round(amount * self.cashback_rate, 2)
+        self.account.cashback_balance = round(self.account.cashback_balance + cashback_amount, 2)
+        description = CB_DEBIT_PAY_DESCRIPTION.format(
+            amount=amount, mcc=mcc, card_id=self.card_id, cashback_amount=cashback_amount
         )
-        self.bank.transaction_log.append(pay_transaction)
+        self._record_payment(amount, mcc, description, cashback_amount)
 
 
 class SavingCard(Card):
@@ -306,9 +490,15 @@ class SavingCard(Card):
         super().__init__(*args, **kwargs)
         self.interest_rate = interest_rate
 
+    @handle_bank_errors
     def accrue_interest(self):
-        account = self.account
-        interest = round((account.balance * self.interest_rate), 2)
+        if self.interest_rate < 0:
+            raise ValidationError(ValidationError.INTEREST_NEGATIVE)
+        self._check_active()
+        if self.interest_rate >= MAX_SAVING_INTEREST_RATE:
+            self._raise_limit_error_and_block(BusinessRuleError(BusinessRuleError.SAVING_RATE_TOO_HIGH))
+
+        interest = round(self.account.balance * self.interest_rate, 2)
         self.account.balance += interest
         transaction = Transaction(
             from_card=None,
@@ -318,9 +508,12 @@ class SavingCard(Card):
             mcc=None,
             description=SAVING_INTEREST_DESCRIPTION.format(interest=interest, card_id=self.card_id),
             timestamp=next_timestamp_after(self.issue_date),
-            cashback=0
         )
         self.bank.transaction_log.append(transaction)
+
+    @handle_bank_errors
+    def pay(self, amount, mcc):
+        raise BusinessRuleError(BusinessRuleError.PAYMENT_NOT_ALLOWED_FOR_SAVING)
 
 
 @dataclass
@@ -369,6 +562,7 @@ class Bank:
             digits[i] = doubled - 9 if doubled > 9 else doubled
         return (10 - sum(digits) % 10) % 10
 
+    @handle_bank_errors
     def apply_for_card(
             self,
             last_name,
@@ -379,11 +573,35 @@ class Bank:
             card_class: type = Card,
             **kwargs,
     ):
+        if not (isinstance(pin, str) and pin.isdigit()):
+            raise ValidationError(ValidationError.PIN_FORMAT_INVALID)
+        if not (isinstance(pin, str) and len(pin) == 4):
+            raise ValidationError(ValidationError.PIN_INVALID)
+        for name in (last_name, first_name):
+            if not (isinstance(name, str) and NAME_PATTERN.fullmatch(name)):
+                raise ValidationError(ValidationError.NAME_INVALID)
+        if payment_system.upper() not in BIN_BY_SYSTEM:
+            raise ValidationError(
+                ValidationError.PAYMENT_SYSTEM_NOT_SUPPORTED.format(payment_system=payment_system)
+            )
+
         user = None
         for customer in self.customers.values():
-            if phone == customer.phone and last_name == customer.last_name and first_name == customer.first_name:
+            if customer.phone == phone:
+                if customer.last_name != last_name or customer.first_name != first_name:
+                    raise BusinessRuleError(BusinessRuleError.USER_CONFLICT)
                 user = customer
                 break
+
+        if user is not None and issubclass(card_class, (SimpleDebitCard, CashbackDebitCard)):
+            debit_types = (SimpleDebitCard, CashbackDebitCard)
+            active_debit_cards = [
+                card for card in user.cards
+                if isinstance(card, debit_types) and card.status == CardStatus.ACTIVE
+            ]
+            if len(active_debit_cards) >= MAX_ACTIVE_DEBIT_CARDS:
+                raise BusinessRuleError(BusinessRuleError.TOO_MANY_DEBIT_CARDS)
+
         if user is None:
             user = User(last_name, first_name, pin, phone, next(self._user_seq))
             self.customers[user.user_id] = user
@@ -402,12 +620,14 @@ class Bank:
         self.cards[card.card_id] = card
         return card
 
+    @handle_bank_errors
     def get_global_history(self):
         history = list(TRANSACTION_HISTORY_HEADER)
         for t in sorted(self.transaction_log, key=lambda t: t.timestamp):
             history.append(t.to_csv())
         return history
 
+    @handle_bank_errors
     def issue_simple_debit_card(
             self, last_name, first_name, pin, phone, payment_system, **kwargs
     ):
@@ -421,6 +641,7 @@ class Bank:
             **kwargs,
         )
 
+    @handle_bank_errors
     def issue_cashback_debit_card(
             self, last_name, first_name, pin, phone, payment_system, **kwargs
     ):
@@ -434,6 +655,7 @@ class Bank:
             **kwargs,
         )
 
+    @handle_bank_errors
     def issue_saving_card(
             self, last_name, first_name, pin, phone, payment_system, **kwargs
     ):
